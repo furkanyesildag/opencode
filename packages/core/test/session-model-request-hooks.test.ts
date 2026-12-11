@@ -23,7 +23,11 @@ import { SessionSystemPrompt } from "@opencode/core/session/system-prompt"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Context, DateTime, Effect } from "effect"
+import PROMPT_ANTHROPIC from "../src/plugin/system-prompt/anthropic.txt"
 import PROMPT_GPT from "../src/plugin/system-prompt/gpt.txt"
+import PROMPT_GPT_6_2 from "../src/plugin/system-prompt/gpt-6.2.txt"
+import PROMPT_ASTRA from "../src/plugin/system-prompt/gpt-astra.txt"
+import PROMPT_META from "../src/plugin/system-prompt/meta.txt"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
@@ -459,42 +463,53 @@ describe("SessionModelRequest Code Mode parallel guidance", () => {
     ),
   )
 
-  it.effect("applies the replacement after model-override prompt hooks rewrite system[0]", () =>
-    Effect.gen(function* () {
-      const hooks = yield* PluginHooks.Service
-      yield* hooks.register("session", "context", (event) =>
-        Effect.sync(() => {
-          const first = event.system[0]
-          if (!first) return
-          event.system[0] = {
-            ...first,
-            text: SessionSystemPrompt.render(PROMPT_GPT, Object.keys(event.tools)),
-          }
-        }),
-      )
-      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
-      const gptBase = SessionSystemPrompt.render(PROMPT_GPT, ["execute"])
+  for (const [name, mode, template] of [
+    ["gpt", "override", PROMPT_GPT],
+    ["gpt-6.2", "override", PROMPT_GPT_6_2],
+    ["gpt-astra", "override", PROMPT_ASTRA],
+    ["anthropic", "append", PROMPT_ANTHROPIC],
+    ["meta", "append", PROMPT_META],
+  ] as const) {
+    it.effect(`applies the replacement after ${name} (${mode}) prompt hook rewrites system[0]`, () =>
+      Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "context", (event) =>
+          Effect.sync(() => {
+            const first = event.system[0]
+            if (!first) return
+            const rendered = SessionSystemPrompt.render(template, Object.keys(event.tools))
+            event.system[0] = {
+              ...first,
+              text: mode === "append" ? `${first.text}\n\n${rendered}` : rendered,
+            }
+          }),
+        )
+        const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+        const defaultBase = SessionSystemPrompt.make(["execute"])
+        const rendered = SessionSystemPrompt.render(template, ["execute"])
+        const familyBase = mode === "append" ? `${defaultBase}\n\n${rendered}` : rendered
 
-      const prepared = yield* requests.primary({
-        session,
-        agent: Agent.ID.make("build"),
-        model,
-        system: [SystemPart.make(SessionSystemPrompt.make(["execute"]))],
-        messages: [],
-        tools: makeTools(["execute"]),
-      })
+        const prepared = yield* requests.primary({
+          session,
+          agent: Agent.ID.make("build"),
+          model,
+          system: [SystemPart.make(defaultBase)],
+          messages: [],
+          tools: makeTools(["execute"]),
+        })
 
-      const text = prepared.request.system[0]?.text ?? ""
-      expect(text).toContain(SessionSystemPrompt.CODEMODE_PARALLEL_LINE)
-      expect(text).not.toContain(SessionSystemPrompt.PARALLEL_TOOLS_LINE)
-      expect(text.replace(SessionSystemPrompt.CODEMODE_PARALLEL_LINE, SessionSystemPrompt.PARALLEL_TOOLS_LINE)).toBe(
-        gptBase,
-      )
-    }).pipe(
-      Effect.provideService(SessionModelTransport.Service, transport),
-      Effect.provide(Flag.testLayer([], { overrides: "full_codemode" })),
-    ),
-  )
+        const text = prepared.request.system[0]?.text ?? ""
+        expect(text).toContain(SessionSystemPrompt.CODEMODE_PARALLEL_LINE)
+        expect(text).not.toContain(SessionSystemPrompt.PARALLEL_TOOLS_LINE)
+        expect(text.replace(SessionSystemPrompt.CODEMODE_PARALLEL_LINE, SessionSystemPrompt.PARALLEL_TOOLS_LINE)).toBe(
+          familyBase,
+        )
+      }).pipe(
+        Effect.provideService(SessionModelTransport.Service, transport),
+        Effect.provide(Flag.testLayer([], { overrides: "full_codemode" })),
+      ),
+    )
+  }
 
   it.effect("keeps the original line when full_codemode is off", () =>
     Effect.gen(function* () {
